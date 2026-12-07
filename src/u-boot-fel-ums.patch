@@ -1,0 +1,76 @@
+diff --git a/board/sunxi/board.c b/board/sunxi/board.c
+index ac9cefc6..43a00cd8 100644
+--- a/board/sunxi/board.c
++++ b/board/sunxi/board.c
+@@ -49,6 +49,7 @@
+ #include <net.h>
+ #include <spl.h>
+ #include <sy8106a.h>
++#include <usb.h>
+ #include <asm/setup.h>
+ #include <status_led.h>
+ 
+@@ -650,6 +651,21 @@ void sunxi_board_init(void)
+ #endif /* CONFIG_XPL_BUILD */
+ 
+ #ifdef CONFIG_USB_GADGET
++int board_usb_init(int index, enum usb_init_type init)
++{
++	struct udevice *dev;
++
++	if (init != USB_INIT_DEVICE)
++		return -ENODEV;
++
++	return uclass_get_device(UCLASS_USB_GADGET_GENERIC, index, &dev);
++}
++
++int board_usb_cleanup(int index, enum usb_init_type init)
++{
++	return 0;
++}
++
+ int g_dnl_board_usb_cable_connected(void)
+ {
+ 	struct udevice *dev;
+diff --git a/dts/upstream/src/arm/allwinner/sun8i-h3-orangepi-pc-plus.dts b/dts/upstream/src/arm/allwinner/sun8i-h3-orangepi-pc-plus.dts
+index 8a49b337..0117024d 100644
+--- a/dts/upstream/src/arm/allwinner/sun8i-h3-orangepi-pc-plus.dts
++++ b/dts/upstream/src/arm/allwinner/sun8i-h3-orangepi-pc-plus.dts
+@@ -84,3 +84,37 @@
+ 	/* eMMC is missing pull-ups */
+ 	bias-pull-up;
+ };
++
++/* Adaptations for 256 MB Allwinner H3 SNES Classic clone board */
++/ {
++	gpio-keys {
++		status = "disabled";
++	};
++};
++
++&r_i2c {
++	status = "disabled";
++};
++
++&mmc1 {
++	status = "disabled";
++};
++
++&mmc2 {
++	status = "disabled";
++};
++
++&emac {
++	status = "disabled";
++};
++
++&usb_otg {
++	dr_mode = "peripheral";
++	status = "okay";
++};
++
++&usbphy {
++	/delete-property/ usb0_id_det-gpios;
++	/delete-property/ usb0_vbus-supply;
++	status = "okay";
++};

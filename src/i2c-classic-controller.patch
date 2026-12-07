@@ -1,0 +1,397 @@
+--- a/i2c-classic-controller.c
++++ b/i2c-classic-controller.c
+@@ -1,9 +1,8 @@
++#include <linux/i2c.h>
+ #include <linux/i2c-dev.h>
+-#ifdef HAVE_SMBUS_H
+-#  include <i2c/smbus.h>
+-#endif
+ #include <linux/uinput.h>
+ #include <sys/ioctl.h>
++#include <signal.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <unistd.h>
+@@ -13,11 +12,43 @@
+ 
+ #define UINPUT_DEV_NAME "Nintendo I²C Controller"
+ 
+-int hq = 0;
+-int analog = 0;
+-int debug = 0;
++static int hq = 0;
++static int analog = 0;
++static int debug = 0;
++static volatile sig_atomic_t running = 1;
+ 
+-int classic_button_map[16] = {
++static void handle_signal(int sig) {
++  (void)sig;
++  running = 0;
++}
++
++static int smbus_access(int file, char read_write, uint8_t command, int size, union i2c_smbus_data *data) {
++  struct i2c_smbus_ioctl_data args;
++  args.read_write = read_write;
++  args.command = command;
++  args.size = size;
++  args.data = data;
++  return ioctl(file, I2C_SMBUS, &args);
++}
++
++static int smbus_write_byte(int file, uint8_t value) {
++  return smbus_access(file, I2C_SMBUS_WRITE, value, I2C_SMBUS_BYTE, NULL);
++}
++
++static int smbus_read_byte(int file) {
++  union i2c_smbus_data data;
++  if (smbus_access(file, I2C_SMBUS_READ, 0, I2C_SMBUS_BYTE, &data) < 0)
++    return -1;
++  return 0x0FF & data.byte;
++}
++
++static int smbus_write_byte_data(int file, uint8_t command, uint8_t value) {
++  union i2c_smbus_data data;
++  data.byte = value;
++  return smbus_access(file, I2C_SMBUS_WRITE, command, I2C_SMBUS_BYTE_DATA, &data);
++}
++
++static int classic_button_map[16] = {
+   0,
+   BTN_TR,
+   BTN_START,
+@@ -35,27 +66,33 @@
+   BTN_SOUTH,
+   BTN_TR2,
+ };
+-int classic_axis_map[6] = {
++
++static int classic_axis_map[6] = {
+   ABS_X, ABS_RX,
+   ABS_Y, ABS_RY,
+   ABS_Z, ABS_RZ,
+ };
+-uint8_t invert_axis[6] = { 0, 0, 1, 1, 0, 0 };
++
++static uint8_t invert_axis[6] = { 0, 0, 1, 1, 0, 0 };
++
+ static void setup_abs(int fd, int chan, int min, int max) {
+   struct uinput_abs_setup s = {
+     .code = chan,
+-    .absinfo = { .minimum = min,  .maximum = max },
++    .absinfo = { .minimum = min, .maximum = max },
+   };
+   ioctl(fd, UI_SET_ABSBIT, chan);
+   ioctl(fd, UI_ABS_SETUP, &s);
+ }
+-int uinput_init() {
++
++static int uinput_init(void) {
+   struct uinput_setup usetup;
+   int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+   if (fd < 0) return -1;
+   ioctl(fd, UI_SET_EVBIT, EV_KEY);
+   for (int i = 0; i < 16; i++) {
+-    classic_button_map[i] && ioctl(fd, UI_SET_KEYBIT, classic_button_map[i]);
++    if (classic_button_map[i]) {
++      ioctl(fd, UI_SET_KEYBIT, classic_button_map[i]);
++    }
+   }
+   /* Adding the basic axes is required for some software to recognize the controller as a gamepad. */
+   ioctl(fd, UI_SET_EVBIT, EV_ABS);
+@@ -64,27 +101,42 @@
+   }
+   memset(&usetup, 0, sizeof(usetup));
+   usetup.id.bustype = BUS_USB;
+-  usetup.id.vendor = 0x1209; // Generic
++  usetup.id.vendor = 0x1209;
+   usetup.id.product = 0x7501;
+   strcpy(usetup.name, UINPUT_DEV_NAME);
+-  ioctl(fd, UI_DEV_SETUP, &usetup);
+-  ioctl(fd, UI_DEV_CREATE);
++  if (ioctl(fd, UI_DEV_SETUP, &usetup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
++    close(fd);
++    return -1;
++  }
+   return fd;
+ }
+-void uinput_emit(int fd, int type, int code, int val) {
++
++static void uinput_destroy(int fd) {
++  if (fd >= 0) {
++    ioctl(fd, UI_DEV_DESTROY);
++    close(fd);
++  }
++}
++
++static void uinput_emit(int fd, int type, int code, int val) {
+   struct input_event ie;
++  memset(&ie, 0, sizeof(ie));
+   ie.type = type;
+   ie.code = code;
+   ie.value = val;
+-  ie.time.tv_sec = 0;
+-  ie.time.tv_usec = 0;
+-  write(fd, &ie, sizeof(ie));
++  if (write(fd, &ie, sizeof(ie)) < 0) {
++    /* ignore transient write errors */
++  }
+ }
+ 
++typedef struct {
++  uint8_t a_prev[6];
++  uint16_t r_prev;
++} dev_state_t;
++
+ #define GET_BUTTON(r, i) ((r & (1 << i)) == 0)
+-void emit_events(int fd, uint16_t r, uint8_t *a) {
+-  static uint8_t a_prev[6];
+-  static uint16_t r_prev = 0xffff;
++
++static void emit_events(int fd, dev_state_t *st, uint16_t r, const uint8_t *a) {
+   int syn = 0;
+   if ((r & 0xFF) == 0 || (r & 0xFF00) == 0) {
+     if (debug) {
+@@ -95,14 +147,16 @@
+   }
+   for (int i = 0; i < 16; i++) {
+     int btn = classic_button_map[i];
+-    if (btn && GET_BUTTON(r, i) != GET_BUTTON(r_prev, i)) {
++    if (btn && GET_BUTTON(r, i) != GET_BUTTON(st->r_prev, i)) {
+       uinput_emit(fd, EV_KEY, btn, GET_BUTTON(r, i));
+       syn = 1;
+     }
+   }
+-  for (int i = 0; i < analog; i++) if (a[i] != a_prev[i]) {
+-    uinput_emit(fd, EV_ABS, classic_axis_map[i], invert_axis[i] ? 128 - a[i] : a[i] - 128);
+-    syn = 1;
++  for (int i = 0; i < analog; i++) {
++    if (a[i] != st->a_prev[i]) {
++      uinput_emit(fd, EV_ABS, classic_axis_map[i], invert_axis[i] ? 128 - a[i] : a[i] - 128);
++      syn = 1;
++    }
+   }
+   if (syn) {
+     if (debug) {
+@@ -115,22 +169,17 @@
+     }
+     uinput_emit(fd, EV_SYN, SYN_REPORT, 0);
+   }
+-  if (a) memcpy(a_prev, a, 6);
+-  r_prev = r;
++  if (a) memcpy(st->a_prev, a, 6);
++  st->r_prev = r;
+ }
+-#define LX(a) ((a)->lx << 2)
+-#define LY(a) ((a)->ly << 2)
+-#define RX(a) (((a)->rx2 + ((a)->rx1 << 1) + ((a)->rx0 << 3)) << 3)
+-#define RY(a) ((a)->ry << 3)
+-#define LT(a) (((a)->lt1 + ((a)->lt0 << 3)) << 3)
+-#define RT(a) ((a)->rt << 3)
+-void to_hq(uint8_t from[4], uint8_t to[6]) {
++
++static void to_hq(const uint8_t from[4], uint8_t to[6]) {
+   struct {
+     uint8_t lx:6, rx0:2;
+     uint8_t ly:6, rx1:2;
+     uint8_t ry:5, lt0:2, rx2:1;
+     uint8_t rt:5, lt1:3;
+-  } *a = (void*)from;
++  } const *a = (const void *)from;
+   to[0] = a->lx << 2;
+   to[1] = (a->rx2 + (a->rx1 << 1) + (a->rx0 << 3)) << 3;
+   to[2] = a->ly << 2;
+@@ -138,16 +187,22 @@
+   to[4] = (a->lt1 + (a->lt0 << 3)) << 3;
+   to[5] = a->rt << 3;
+ }
+-void emit_analog(int fd, char *pr) {
++
++static void emit_analog(int fd, dev_state_t *st, const uint8_t *pr) {
+   uint8_t hq_axes[6];
+   to_hq(pr, hq_axes);
+-  emit_events(fd, *(uint16_t *)(pr + 4), hq_axes);
++  uint16_t buttons = (uint16_t)pr[4] | ((uint16_t)pr[5] << 8);
++  emit_events(fd, st, buttons, hq_axes);
+ }
+-void emit_analog_hq(int fd, char *pr) {
+-  emit_events(fd, *(uint16_t *)(pr + 6), pr);
++
++static void emit_analog_hq(int fd, dev_state_t *st, const uint8_t *pr) {
++  uint16_t buttons = (uint16_t)pr[6] | ((uint16_t)pr[7] << 8);
++  emit_events(fd, st, buttons, pr);
+ }
+-void emit_digital(int fd, char *pr) {
+-  emit_events(fd, *(uint16_t *)pr, 0);
++
++static void emit_digital(int fd, dev_state_t *st, const uint8_t *pr) {
++  uint16_t buttons = (uint16_t)pr[0] | ((uint16_t)pr[1] << 8);
++  emit_events(fd, st, buttons, NULL);
+ }
+ 
+ #define RECONNECT_DELAY_US 500000
+@@ -156,26 +211,27 @@
+ #define I2C_DELAY_US 10
+ #define I2C_READ_AT_ZERO_DELAY_US 120
+ 
+-int read_bytes(int file, int offset, int c, char *to) {
+-  int res = i2c_smbus_write_byte(file, offset);
++static int read_bytes(int file, int offset, int c, uint8_t *to) {
++  int res = smbus_write_byte(file, (uint8_t)offset);
+   if (res < 0) return res;
+   usleep(offset == 0 ? I2C_READ_AT_ZERO_DELAY_US : I2C_DELAY_US);
+   for (int i = 0; i < c; i++) {
+-    res = i2c_smbus_read_byte(file);
++    res = smbus_read_byte(file);
+     if (res < 0) return res;
+-    to[i] = res;
++    to[i] = (uint8_t)res;
+     usleep(I2C_DELAY_US);
+   }
+   return c;
+ }
+-int initialize(int file) {
+-  int res = i2c_smbus_write_byte_data(file, 0xf0, 0x55);
++
++static int initialize_controller(int file) {
++  int res = smbus_write_byte_data(file, 0xf0, 0x55);
+   if (res < 0) return res;
+   usleep(I2C_DELAY_US);
+-  res = i2c_smbus_write_byte_data(file, 0xfb, 0x00);
++  res = smbus_write_byte_data(file, 0xfb, 0x00);
+   if (res < 0) return res;
+   usleep(I2C_DELAY_US);
+-  res = i2c_smbus_write_byte_data(file, 0xfe, hq ? 0x03 : 0x01);
++  res = smbus_write_byte_data(file, 0xfe, hq ? 0x03 : 0x01);
+   if (res < 0) return res;
+   usleep(I2C_DELAY_US);
+   return 0;
+@@ -184,8 +240,12 @@
+ int main(int argc, char **argv) {
+   int adapter_nr = 1;
+   int hz = 60;
+-  char filename[20];
++  char filename[32];
+   int opt;
++
++  signal(SIGINT, handle_signal);
++  signal(SIGTERM, handle_signal);
++
+   while ((opt = getopt(argc, argv, "y:f:ha::d")) != -1) {
+     switch (opt) {
+       case 'y':
+@@ -211,63 +271,70 @@
+         exit(EXIT_FAILURE);
+     }
+   }
+-  int read_len = analog ? hq ? 8 : 6 : 2;
+-  int read_addr = analog ? 0 : hq ? 6 : 4;
+-  void (*parse_func)(int fd, char *pr) = analog ? hq ? emit_analog_hq : emit_analog : emit_digital;
+ 
+-  snprintf(filename, sizeof(filename) - 1, "/dev/i2c-%d", adapter_nr);
++  int read_len = analog ? (hq ? 8 : 6) : 2;
++  int read_addr = analog ? 0 : (hq ? 6 : 4);
++  void (*parse_func)(int fd, dev_state_t *st, const uint8_t *pr) =
++      analog ? (hq ? emit_analog_hq : emit_analog) : emit_digital;
++
++  snprintf(filename, sizeof(filename), "/dev/i2c-%d", adapter_nr);
+   int file = open(filename, O_RDWR);
+-  int uinput_fd = uinput_init();
+-  if (uinput_fd < 0) {
+-    perror("uinput init");
+-    exit(EXIT_FAILURE);
+-  }
+   if (file < 0) {
+     perror("open i2c device");
+     exit(EXIT_FAILURE);
+   }
+   if (ioctl(file, I2C_SLAVE, 0x52) < 0) {
+-    perror("ioctl");
++    perror("ioctl I2C_SLAVE");
++    close(file);
+     exit(EXIT_FAILURE);
+   }
++
++  int uinput_fd = -1;
+   int connected = 0;
+-  int hearbeat = 0;
+-  for(;;) {
++  int heartbeat = 0;
++  dev_state_t st;
++  memset(&st, 0, sizeof(st));
++  st.r_prev = 0xffff;
++
++  while (running) {
+     if (connected) {
+       uint8_t r[8];
+       int res = read_bytes(file, read_addr, read_len, r);
+-      for(int retries = 0; res < 0 && retries < RETRIES_MAX; retries++) {
++      for (int retries = 0; res < 0 && retries < RETRIES_MAX && running; retries++) {
+         usleep(RETRY_DELAY_US);
+         res = read_bytes(file, read_addr, read_len, r);
+       }
+       if (res < 0) {
+         connected = 0;
++        uinput_destroy(uinput_fd);
++        uinput_fd = -1;
+         perror("read");
+         continue;
+       }
+-      parse_func(uinput_fd, r);
+-      if (++hearbeat % (hz * 2) == 0) {
+-        uint8_t id;
+-        read_bytes(file, 0xfc, 1, &id);
+-        if (id == 0xff /* != 0xa4 */) {
++      parse_func(uinput_fd, &st, r);
++      if (++heartbeat % (hz * 2) == 0) {
++        uint8_t id = 0xff;
++        if (read_bytes(file, 0xfc, 1, &id) < 0 || id == 0xff) {
+           fprintf(stderr, "controller setup lost: %02x\n", id);
+           connected = 0;
++          uinput_destroy(uinput_fd);
++          uinput_fd = -1;
+           continue;
+         }
+       }
+       usleep(1000000 / hz);
+     } else {
+       uint8_t id[6];
+-      if (initialize(file) < 0 || read_bytes(file, 0xfa, 6, id) < 0) {
+-        perror("init");
++      if (initialize_controller(file) < 0 || read_bytes(file, 0xfa, 6, id) < 0) {
+         usleep(RECONNECT_DELAY_US);
+         continue;
+       }
+-      printf("Detected device:");
+-      for(int i = 0; i < 6; i++) {
++      printf("Detected device on %s:", filename);
++      for (int i = 0; i < 6; i++) {
+         printf(" %02X", id[i]);
+       }
+       printf("\n");
++      fflush(stdout);
+       if (id[2] != 0xa4 || id[3] != 0x20) {
+         fprintf(stderr, "unknown device id %02x%02x\n", (int)id[2], (int)id[3]);
+         usleep(RECONNECT_DELAY_US);
+@@ -278,8 +345,21 @@
+         usleep(RECONNECT_DELAY_US);
+         continue;
+       }
++      memset(&st, 0, sizeof(st));
++      memset(st.a_prev, 128, sizeof(st.a_prev));
++      st.r_prev = 0xffff;
++      uinput_fd = uinput_init();
++      if (uinput_fd < 0) {
++        perror("uinput init");
++        usleep(RECONNECT_DELAY_US);
++        continue;
++      }
+       connected = 1;
++      heartbeat = 0;
+     }
+   }
++
++  uinput_destroy(uinput_fd);
++  close(file);
+   return EXIT_SUCCESS;
+ }

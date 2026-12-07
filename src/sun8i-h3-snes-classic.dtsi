@@ -1,0 +1,57 @@
+/* Device Tree overrides for 256 MB Allwinner H3 SNES Classic clone board */
+
+&mmc1 {
+	status = "disabled";
+};
+
+&mmc2 {
+	status = "disabled";
+};
+
+&emac {
+	status = "disabled";
+};
+
+&i2c0 {
+	status = "okay";
+};
+
+&i2c2 {
+	status = "okay";
+};
+
+&r_i2c {
+	status = "disabled";
+	/delete-node/ regulator@65;
+};
+
+/ {
+	reg_vdd_cpux_fixed: vdd-cpux-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd-cpux";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-boot-on;
+		regulator-always-on;
+		vin-supply = <&reg_vcc5v0>;
+	};
+
+	gpio-keys {
+		/delete-node/ switch-4;
+
+		reset-power {
+			label = "reset-power";
+			linux,code = <0x74>;
+			gpios = <&pio 0 16 1>;
+			debounce-interval = <20>;
+		};
+	};
+
+	__symbols__ {
+		reg_vdd_cpux = "/vdd-cpux-regulator";
+	};
+};
+
+&cpu0 {
+	cpu-supply = <&reg_vdd_cpux_fixed>;
+};

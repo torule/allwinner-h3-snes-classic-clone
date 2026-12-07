@@ -1,0 +1,13 @@
+[Unit]
+Description=Nintendo Classic I2C Controller Service
+After=systemd-udevd.service
+Before=retroarch.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/nintendo-i2c-launch.sh
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+# Upstream archives and repositories (fetch from original sources; see README.md)
+downloads/
+
+# Generated disk images, bootloaders, and compiled artifacts
+*.img
+*.img.gz
+*.bin
+*.dtb
+src/overlay/usr/bin/i2c-classic-controller
+
+# Patch / editor temporary files
+*.orig
+*.rej
+*~
+.DS_Store

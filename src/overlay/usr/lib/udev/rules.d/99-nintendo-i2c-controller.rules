@@ -1,0 +1,1 @@
+ACTION=="add|change", SUBSYSTEM=="input", ATTRS{name}=="Nintendo I²C Controller", ENV{ID_INPUT_KEY}="", ENV{ID_INPUT_JOYSTICK}="1"

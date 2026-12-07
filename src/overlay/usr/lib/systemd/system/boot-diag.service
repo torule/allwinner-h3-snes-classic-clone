@@ -1,0 +1,10 @@
+[Unit]
+Description=Write boot and performance diagnostics
+After=retroarch.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/boot-diag.sh
+
+[Install]
+WantedBy=retroarch.target
